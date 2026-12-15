@@ -1,5 +1,5 @@
 // Network-first cache so the app opens even without internet.
-const C = 'bike-coach-v1';
+const C = 'bike-coach-v2';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(C).then(c => c.addAll(SHELL)).catch(() => {}));
