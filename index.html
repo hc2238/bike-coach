@@ -248,16 +248,18 @@ function learn(L, rpm, p) {
 const st = (d, p, label, c) => ({ d, p, label, c });
 const rp = (d, p, p2, label) => ({ d, p, p2, label });
 const ivs = (n, on, p, lab, off, po, c = '85–95') => { const a = []; for (let i = 1; i <= n; i++) { a.push(st(on, p, `${lab} ${i}/${n}`, c)); if (i < n) a.push(st(off, po, 'Recover', '80–90')); } return a; };
-const WU = rp(600, .45, .7, 'Warm-up'), CD = rp(300, .55, .4, 'Cool-down');
+// interval sessions are kept to about 30–35 min: a 5 min warm-up and a 3 min cool-down are plenty
+const WU = rp(300, .45, .7, 'Warm-up'), CD = rp(180, .55, .4, 'Cool-down');
+const WUV = [rp(240, .45, .7, 'Warm-up'), st(60, 1, 'Opener: 1 min hard'), st(60, .5, 'Easy')]; // VO2 days: include one hard minute
 const LIB = [
   { id: 'free', name: 'Free ride', free: true, desc: 'Set your own target with + and −, in watts or resistance level. Runs until you end it.', steps: [] },
   { id: 'ramp', name: 'FTP ramp test', ramp: true, desc: '5 min warm-up, then the target rises every minute until you can’t hold it. Your FTP is 75% of your best minute. Do it first, then every 4–6 weeks.', steps: [rp(300, .35, .5, 'Warm-up'), ...Array.from({ length: 40 }, (_, i) => st(60, +(.5 + .06 * i).toFixed(2), 'Ramp step ' + (i + 1), '85–95'))] },
   { id: 'easy', name: 'Easy endurance', desc: 'Steady, conversational effort. A good first ride and a recovery day.', steps: [rp(300, .4, .6, 'Warm-up'), st(1200, .62, 'Endurance', '80–90'), rp(300, .55, .4, 'Cool-down')] },
-  { id: 'end60', name: 'Endurance', desc: 'A longer steady ride that builds your aerobic base.', steps: [rp(600, .4, .62, 'Warm-up'), st(2700, .66, 'Endurance', '80–90'), CD] },
-  { id: 'tempo', name: 'Tempo 3×10', desc: 'Comfortably hard blocks with short recoveries.', steps: [WU, ...ivs(3, 600, .8, 'Tempo', 180, .55), CD] },
-  { id: 'ss', name: 'Sweet spot 3×8', desc: 'Hard but sustainable: the most time-efficient way to raise FTP.', steps: [WU, ...ivs(3, 480, .88, 'Sweet spot', 240, .55), CD] },
-  { id: 'thr', name: 'Threshold 2×12', desc: 'Right at FTP. Tough; try it once sweet spot feels manageable.', steps: [WU, ...ivs(2, 720, .95, 'Threshold', 360, .55), CD] },
-  { id: 'vo2', name: 'VO2 max 5×3', desc: 'Short, very hard efforts with equal rest. Raises your ceiling.', steps: [WU, ...ivs(5, 180, 1.15, 'VO2', 180, .5, '90–100'), CD] },
+  { id: 'end60', name: 'Endurance', desc: 'A longer steady ride that builds your aerobic base.', steps: [rp(600, .4, .62, 'Warm-up'), st(2700, .66, 'Endurance', '80–90'), rp(300, .55, .4, 'Cool-down')] },
+  { id: 'tempo', name: 'Tempo 2×10', desc: 'Comfortably hard blocks with a short recovery.', steps: [WU, ...ivs(2, 600, .8, 'Tempo', 180, .55), CD] },
+  { id: 'ss', name: 'Sweet spot 2×10', desc: 'Hard but sustainable: the most time-efficient way to raise FTP.', steps: [WU, ...ivs(2, 600, .88, 'Sweet spot', 240, .55), CD] },
+  { id: 'thr', name: 'Threshold 2×10', desc: 'Right at FTP. Tough; try it once sweet spot feels manageable.', steps: [WU, ...ivs(2, 600, .95, 'Threshold', 300, .55), CD] },
+  { id: 'vo2', name: 'VO2 max 4×3', desc: 'Short, very hard efforts with equal rest. Raises your ceiling.', steps: [...WUV, ...ivs(4, 180, 1.15, 'VO2', 180, .5, '90–100'), CD] },
   { id: 'hills', name: 'Rolling hills (levels)', desc: 'The bike changes resistance level like rolling terrain; you choose the effort with your cadence.', steps: [{ d: 300, L: 3, label: 'Warm-up' }, { d: 180, L: 6, label: 'Climb' }, { d: 120, L: 4, label: 'Flat' }, { d: 240, L: 8, label: 'Long climb' }, { d: 120, L: 4, label: 'Descent' }, { d: 180, L: 9, label: 'Steep climb' }, { d: 120, L: 5, label: 'Flat' }, { d: 300, L: 7, label: 'Climb' }, { d: 120, L: 4, label: 'Descent' }, { d: 120, L: 10, label: 'Final kick' }, { d: 300, L: 3, label: 'Cool-down' }] }
 ];
 const allW = () => [...LIB, ...store.get('imported', [])];
