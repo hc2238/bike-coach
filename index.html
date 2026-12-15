@@ -240,18 +240,19 @@ function kOf(L) {
   let lo = null, hi = null;
   for (const l of known) { if (l < L) lo = l; if (l > L && hi == null) hi = l; }
   if (lo != null && hi != null) return M.k[lo] + (M.k[hi] - M.k[lo]) * (L - lo) / (hi - lo);
-  // outside what's been learned: extend with the learned slope (or the starting guess)
-  let b = KB;
-  if (known.length >= 2) { const a = known[0], z = known[known.length - 1]; b = clamp((M.k[z] - M.k[a]) / (z - a), .08, .8); }
+  // Don't magnify the difference between two noisy samples across the whole range.
   const a = lo != null ? lo : hi;
-  return Math.max(.1, M.k[a] + b * (L - a));
+  return Math.max(.1, M.k[a] + KB * (L - a));
 }
 const pred = (L, rpm) => kOf(L) * rpm;
 function learn(L, rpm, p) {
   if (rpm < 35 || p <= 0) return;
   const k = p / rpm, n = (M.n[L] || 0) + 1;
+  const next = M.k[L] == null ? k : M.k[L] + Math.max(0.04, 1 / n) * (k - M.k[L]);
+  if (!Number.isFinite(next) || learnedLevels().some(l =>
+    (l < L && M.k[l] >= next) || (l > L && M.k[l] <= next))) return;
   M.n[L] = n;
-  M.k[L] = M.k[L] == null ? k : M.k[L] + Math.max(0.04, 1 / n) * (k - M.k[L]);
+  M.k[L] = next;
 }
 
 // ---------- workouts ----------
@@ -299,15 +300,19 @@ function drawProf(svg, steps, o = {}) {
 }
 
 // ---------- live data ----------
-const live = { power: 0, cad: 0, speed: 0, resRaw: null, hr: null, hrAt: 0, at: 0 };
+const live = { power: 0, cad: 0, speed: 0, resRaw: null, hr: null, hrAt: 0, cadAt: 0, powerAt: 0, resAt: 0 };
 let bike = null, hrm = null, R = null;
+function resetTelemetry() {
+  Object.assign(live, { power: 0, cad: 0, speed: 0, resRaw: null, cadAt: 0, powerAt: 0, resAt: 0 });
+  if (R) { H.length = 0; R.lowFor = 0; R.recovering = true; }
+}
 function onBikeData(d) {
-  if (d.power != null) live.power = Math.max(0, d.power);
-  if (d.cadence != null) live.cad = d.cadence;
+  const now = Date.now();
+  if (d.power != null) { live.power = Math.max(0, d.power); live.powerAt = now; }
+  if (d.cadence != null) { live.cad = d.cadence; live.cadAt = now; }
   if (d.speed != null) live.speed = d.speed;
-  if (d.res != null) live.resRaw = d.res;
+  if (d.res != null) { live.resRaw = d.res; live.resAt = now; }
   if (d.hr && !hrm) { live.hr = d.hr; live.hrAt = Date.now(); }
-  live.at = Date.now();
 }
 function parseBike(v) {
   const d = {}, L = v.byteLength; let o = 2; const f = v.getUint16(0, true); const has = n => o + n <= L;
@@ -349,11 +354,15 @@ class FTMS {
     this.cp.oncharacteristicvaluechanged = e => this.onCP(e.target.value);
     await this.cp.startNotifications();
     const bd = await svc.getCharacteristic(0x2ad2);
-    bd.oncharacteristicvaluechanged = e => onBikeData(parseBike(e.target.value));
+    bd.oncharacteristicvaluechanged = e => {
+      if (bike === this && this.ready) onBikeData(parseBike(e.target.value));
+    };
     await bd.startNotifications();
     this.q = Promise.resolve(); this.pending = null;
     await this.cmd([0x00]);
     await this.cmd([0x07]);
+    if (bike === this) resetTelemetry();
+    this.confirmedAt = null;
     this.lastL = null; this.lastW = null; this.ready = true;
   }
   async lost() {
@@ -387,8 +396,13 @@ class FTMS {
     L = clamp(Math.round(L), S.minL, S.maxL);
     if (L === this.lastL) return 1;
     this.lastL = L; this.lastW = null;
+    const request = this.levelRequest = {};
+    this.confirmedAt = null;
     const b = S.resFmt === 'u8x1' ? [4, L] : S.resFmt === 's16x10' ? [4, (L * 10) & 255, (L * 10) >> 8] : [4, L * 10];
     const c = await this.cmd(b);
+    if (this.levelRequest !== request || this.lastL !== L) return c;
+    if (c === 1) this.confirmedAt = Date.now();
+    if (c === -1) toast('The bike didn’t confirm the level change. If the resistance feels wrong, end the ride and reconnect.');
     if (c !== 1 && c !== -1 && this.lastL === L) this.lastL = null;
     return c;
   }
@@ -439,6 +453,7 @@ async function connectBike(demo) {
     setPill('Connecting…');
     await b.connect();
     if (bike && bike !== b) bike.disconnect();
+    resetTelemetry();
     bike = b; M = demo ? { k: {}, n: {} } : realM;
     if (b.info.resMin != null && b.info.resMax > b.info.resMin) { S.minL = Math.max(1, Math.ceil(b.info.resMin)); S.maxL = Math.floor(b.info.resMax); saveS(); }
     setPill(b.name, 'on'); toast('Connected to ' + b.name);
@@ -454,7 +469,7 @@ async function connectHr() {
   catch (e) { if (e.name !== 'NotFoundError') toast('Could not connect heart rate: ' + e.message); }
   renderConn();
 }
-function disconnectBike() { if (R) return toast('End the ride first'); bike?.disconnect(); bike = null; setPill('Not connected'); renderConn(); }
+function disconnectBike() { if (R) return toast('End the ride first'); bike?.disconnect(); bike = null; M = realM; setPill('Not connected'); renderConn(); }
 
 // ---------- audio & screen ----------
 let ac = null, wl = null;
@@ -491,15 +506,23 @@ function stopRide() {
 function tick(adv) {
   const r = R; if (!r) return;
   const now = Date.now();
-  if (now - live.at > 4000) { live.cad = 0; live.power = 0; }
+  const ready = bike && bike.ready;
+  const fresh = now - live.cadAt <= 4000 && now - live.powerAt <= 4000;
+  const newCad = live.cadAt !== r.seenCad;
+  r.inRamp = !!(r.w.ramp && r.t >= 300);
+  if (!ready || !fresh || r.manual) {
+    r.lowFor = 0; r.recovering = true; H.length = 0;
+  } else if (adv && newCad) {
+    r.seenCad = live.cadAt;
+    H.push([live.power, live.cad]); if (H.length > 30) H.shift();
+    r.lowFor = live.cad < (r.inRamp ? 30 : 10) ? r.lowFor + 1 : 0;
+  }
   if (live.hrAt && now - live.hrAt > 6000) live.hr = null;
-  if (adv) { H.push([live.power, live.cad]); if (H.length > 30) H.shift(); }
   const av = (n, i) => { const s = H.slice(-n); return s.length ? s.reduce((a, x) => a + x[i], 0) / s.length : 0; };
   const p3 = av(3, 0), c3 = av(3, 1);
-  if (adv) r.lowFor = live.cad < (r.inRamp ? 30 : 10) ? r.lowFor + 1 : 0;
-  const ready = bike && bike.ready;
   if (r.manual) r.state = 'paused';
   else if (!ready) r.state = 'nobike';
+  else if (!fresh) r.state = 'nodata';
   else if (r.t === 0 && live.cad < 20) r.state = 'waiting';
   else if (r.inRamp && r.lowFor >= 6) return finish();
   else if (S.autoPause && !r.inRamp && r.lowFor >= 3) r.state = 'paused';
@@ -507,18 +530,25 @@ function tick(adv) {
 
   let step = null, idx = -1;
   if (!r.w.free) [step, idx] = stepAt(r, r.t);
-  r.inRamp = !!(r.w.ramp && r.t >= 300);
   let tg;
   if (r.w.free) tg = r.fMode === 'erg' ? { w: r.fW } : { L: clamp(r.fL, S.minL, S.maxL) };
   else if (step.L != null) tg = { L: clamp(step.L + r.lOff, S.minL, S.maxL) };
   else { const f = step.p2 != null ? step.p + (step.p2 - step.p) * clamp((r.t - step.s) / step.d, 0, 1) : step.p; tg = { w: Math.max(20, Math.round(f * S.ftp * (1 + r.bias / 100))) }; }
   r.tg = tg;
-  // smooth cadence only once you're pedaling steadily, so a restart isn't read as slow pedaling
-  if (ready) control(r, tg, H.slice(-3).every(x => x[1] >= 40) ? c3 : live.cad);
+  if (r.state === 'riding' && (newCad || !adv)) control(r, tg, c3);
 
   if (adv && r.state === 'riding') {
     r.samples.push([r.t, Math.round((now - r.start) / 1000), Math.round(live.power), Math.round(live.cad), live.hr ?? null, bike.lastL ?? null, tg.w ?? null, +(live.speed || 0).toFixed(1)]);
-    if (bike.lastL != null && now - r.lastChange > 5000) learn(bike.lastL, live.cad, live.power);
+    const L = bike.lastL, since = bike.kind === 'ftms' ? bike.confirmedAt : r.lastChange;
+    const rpm = H.slice(-3).map(x => x[1]);
+    const agrees = live.resRaw == null || (now - live.resAt <= 4000 &&
+      (live.resRaw === L || live.resRaw === L * 10));
+    if (L != null && since != null && agrees && newCad && live.powerAt !== r.seenPower &&
+        Math.min(live.powerAt, live.cadAt) - since > 5000 && Math.abs(live.powerAt - live.cadAt) <= 1000 &&
+        rpm.length === 3 && Math.min(...rpm) >= 35 && Math.max(...rpm) - Math.min(...rpm) <= 5) {
+      learn(L, live.cad, live.power);
+    }
+    r.seenPower = live.powerAt;
     r.t++;
     if (!r.w.free) {
       const left = step.s + step.d - r.t;
@@ -527,7 +557,7 @@ function tick(adv) {
     }
   }
   // does the bike follow the level we ask for?
-  if (adv && bike?.kind === 'ftms' && bike.lastL != null && live.resRaw != null && now - r.lastChange > 6000) {
+  if (adv && ready && fresh && bike.kind === 'ftms' && bike.lastL != null && now - live.resAt <= 4000 && now - r.lastChange > 6000) {
     const L = bike.lastL, ok = live.resRaw === L || live.resRaw === L * 10;
     r.mis = ok ? 0 : r.mis + 1;
     if (r.mis === 15) toast(`The bike reports level ${live.resRaw} but the app asked for ${L}. Try another “Resistance command format” in Settings.`);
@@ -539,28 +569,38 @@ function tick(adv) {
 function control(r, tg, cad) {
   if (tg.L != null) { if (bike.lastL !== tg.L) { bike.setLevel(tg.L); r.lastChange = Date.now(); } return; }
   if (S.erg === 'bike' && bike.kind === 'ftms') { if (bike.lastW !== tg.w) bike.setPower(tg.w); return; }
-  // app ERG: pick the level whose predicted watts at your cadence is closest to the target.
-  // Below 40 rpm (stopping, or struggling) never pile on resistance: that avoids the ERG "death spiral".
-  const now = Date.now(), slow = live.cad < 40, rpm = cad >= 40 && !slow ? cad : 70, cur = bike.lastL;
+  // Compare consecutive targets, even when the previous step kept the same level.
+  const jump = r.lastW != null && Math.abs(tg.w - r.lastW) > .05 * r.lastW;
+  r.lastW = tg.w;
+  const now = Date.now(), cur = bike.lastL, recent = H.slice(-3).map(x => x[1]);
+  // Separate entry and exit thresholds. Wait for the spin-up to settle before adding load.
+  if (live.cad < 40 || recent.length < 3) r.recovering = true;
+  if (recent.length === 3 && Math.min(live.cad, ...recent) >= 45 &&
+      Math.max(...recent) - Math.min(...recent) <= 6) r.recovering = false;
+  const hold = r.recovering || live.cad < 45 || live.cad < recent[0] - 4;
+  if (hold && cur == null) return;
+  const rpm = r.recovering ? Math.max(70, live.cad) : cad;
   let best = cur ?? 3, be = Infinity;
   for (let L = S.minL; L <= S.maxL; L++) { const e = Math.abs(Math.log(pred(L, rpm) / tg.w)); if (e < be) { be = e; best = L; } }
-  if (best === cur || (slow && cur != null && best > cur)) return;
-  const jump = !r.lastW || Math.abs(tg.w / r.lastW - 1) > .05;
-  if (cur != null && !jump) {
+  if (recent.length >= 2 && recent.slice(-2).every(c => c < 30)) best = S.minL;
+  if (best === cur || (hold && best > cur)) return;
+  const relief = cur != null && best < cur && (r.recovering || pred(cur, rpm) > 1.2 * tg.w);
+  if (cur != null && !jump && !relief) {
     // the bike's power reading lags a level change by 1–2 s, so give each level time to settle
     if (now - r.lastChange < 8000) return;
     // and only move when the current level is clearly worse, so a target between two levels doesn't flip-flop
     const eCur = Math.abs(Math.log(pred(cur, rpm) / tg.w));
     if (eCur < .07 || eCur - be < .05) return;
   }
-  bike.setLevel(best); r.lastChange = now; r.lastW = tg.w;
+  if (rpm < 65) best = Math.min(best, (cur ?? S.minL) + 1);
+  bike.setLevel(best); r.lastChange = now;
 }
 function renderRide(r, step, idx, p3, c3) {
   $('#rEl').textContent = fmt(r.t);
   $('#rRem').textContent = r.w.free ? '' : r.w.ramp ? (r.inRamp ? 'Ramp: hold on!' : 'Warm-up') : fmt(r.total - r.t) + ' left';
   $('#rStep').textContent = r.w.free ? (r.fMode === 'erg' ? 'Holding your target watts' : 'Fixed resistance level') : step.label + (step.c ? ' · cadence ' + step.c : '');
   const sb = $('#rState');
-  const msg = { waiting: 'Start pedaling to begin', paused: r.manual ? 'Paused' : 'Paused: pedal to resume', nobike: bike?.reco ? 'Bike reconnecting…' : 'Bike disconnected' }[r.state];
+  const msg = { nodata: 'Waiting for cadence and power…', waiting: 'Start pedaling to begin', paused: r.manual ? 'Paused' : 'Paused: pedal to resume', nobike: bike?.reco ? 'Bike reconnecting…' : 'Bike disconnected' }[r.state];
   sb.hidden = !msg;
   if (msg) sb.innerHTML = esc(msg) + (r.state === 'nobike' && !bike?.reco ? '<button id="rRe">Reconnect</button>' : '');
   $('#rP').textContent = Math.round(p3);
@@ -623,12 +663,12 @@ const mkRec = r => ({ id: String(r.start), start: r.start, name: r.w.name, wid: 
 async function finish() {
   const r = R; if (!r) return;
   stopRide();
-  if (bike?.kind === 'ftms') { saveM(); bike.setLevel(Math.min(S.maxL, S.minL + 2)); }
+  if (bike?.kind === 'ftms') { saveM(); if (bike.ready) bike.setLevel(S.minL); }
   if (r.samples.length < 30) { DB.del('inprogress').catch(() => {}); return toast('Ride was under 30 seconds, so it wasn’t saved'); }
   const rec = mkRec(r);
   let head = `<h3>Ride saved</h3><p class="sub">${esc(r.w.name)}</p>`, btns = [{ t: 'Done', v: null, cls: 'pri' }];
   if (r.w.ramp) {
-    const b = best(r.samples, 60), f = Math.round(b * .75);
+    const b = best(r.samples.filter(s => s[0] >= 300), 60), f = Math.round(b * .75);
     if (f > 0) rec.ftpResult = f;
     if (!f) { head = `<h3>Ramp test ended early</h3><p>The test needs at least a full minute of the ramp to estimate your FTP. Your FTP is unchanged.</p>`; }
     else head =`<h3>Ramp test result</h3><p>Best minute: <b>${b} W</b>. Your FTP is about</p><div class="big-result">${f} W</div><p class="sub">Current setting: ${S.ftp} W.</p>`;
@@ -797,9 +837,9 @@ function renderConn() {
 }
 function updateMini() {
   if (!bike || !$('#mP')) return;
-  if (Date.now() - live.at > 4000) { live.cad = 0; live.power = 0; }
   if (live.hrAt && Date.now() - live.hrAt > 6000) live.hr = null;
-  $('#mP').textContent = Math.round(live.power); $('#mC').textContent = Math.round(live.cad);
+  $('#mP').textContent = Date.now() - live.powerAt <= 4000 ? Math.round(live.power) : '–';
+  $('#mC').textContent = Date.now() - live.cadAt <= 4000 ? Math.round(live.cad) : '–';
   $('#mL').textContent = bike.lastL ?? '–'; $('#mH').textContent = live.hr ?? '–';
 }
 function renderHome() {
