@@ -52,7 +52,7 @@ main{max-width:980px;margin:0 auto;padding:0 16px}
 .wh span{color:var(--mute);font-size:14px;white-space:nowrap}
 .mprof{width:100%;height:46px;display:block}
 .imp{margin-top:14px}
-.tabs{position:fixed;bottom:0;left:0;right:0;display:grid;grid-template-columns:repeat(3,1fr);background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);z-index:5}
+.tabs{position:fixed;bottom:0;left:0;right:0;display:grid;grid-template-columns:repeat(4,1fr);background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);z-index:5}
 .tabs button{min-height:62px;border:0;background:none;font-weight:600;color:var(--mute)}
 .tabs .on{color:var(--ink);box-shadow:inset 0 3px var(--red)}
 .empty,.sub{color:var(--mute)}
@@ -62,6 +62,15 @@ main{max-width:980px;margin:0 auto;padding:0 16px}
 .hrow{display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:8px}
 .hs{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:2px 12px;font-size:14px;color:var(--mute);text-align:right}
 .tag{display:inline-block;font-size:12px;background:var(--panel);border-radius:6px;padding:0 6px;margin-left:6px;color:var(--mute)}
+.pcard{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:8px}
+.pcard p{margin:6px 0 0}.pcard small{color:var(--mute);display:block}
+.pt{display:flex;align-items:center;gap:10px;font:700 26px/1.15 "Inter Tight",system-ui,sans-serif;margin:4px 0}
+.dot{display:inline-block;flex:none;width:11px;height:11px;border-radius:50%}
+.plist{display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
+.pday{display:flex;align-items:center;gap:12px;width:100%;text-align:left;padding:12px 14px;border-radius:10px;background:var(--card);border:1px solid var(--line);color:var(--ink);font-size:16px}
+.pday.rest{background:none;border-color:transparent;color:var(--mute);padding:4px 14px;font-size:15px}
+.pday .d{width:112px;flex:none;color:var(--mute);font-size:14px}
+.pday .pn{flex:1;display:flex;align-items:center;gap:8px;font-weight:600}.pday .pm{color:var(--mute);font-size:14px;white-space:nowrap}
 .field{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:12px 0;border-bottom:1px solid var(--line)}
 .field label{flex:1}
 input,select{font-size:16px;min-height:44px;padding:0 10px;border-radius:8px;border:1.5px solid var(--line);background:var(--card);color:var(--ink)}
@@ -138,10 +147,11 @@ dialog h3{margin-top:0}
   <div id="wlist" class="wlist"></div>
   <label class="btn ghost imp">Import .zwo workout file<input type="file" id="zwo" accept=".zwo,.xml" multiple hidden></label>
  </section>
+ <section id="v-plan" hidden></section>
  <section id="v-hist" hidden><h2>Ride history</h2><div id="hlist"></div></section>
  <section id="v-set" hidden></section>
 </main>
-<nav class="tabs"><button data-v="home" class="on">Workouts</button><button data-v="hist">History</button><button data-v="set">Settings</button></nav>
+<nav class="tabs"><button data-v="home" class="on">Workouts</button><button data-v="plan">Plan</button><button data-v="hist">History</button><button data-v="set">Settings</button></nav>
 
 <div id="ride" class="ride" hidden>
  <div class="rtop"><div><div id="rName" class="rname"></div><div id="rStep" class="rstep"></div></div><div class="rclock"><span id="rEl">0:00</span><small id="rRem"></small></div></div>
@@ -625,7 +635,7 @@ async function finish() {
     if (f) btns = rec.demo ? [{ t: 'Done (demo, FTP unchanged)', v: null, cls: 'pri' }] : [{ t: 'Keep ' + S.ftp + ' W', v: null }, { t: 'Use ' + f + ' W', v: 'ftp', cls: 'pri' }];
   }
   try { await DB.put(rec); await DB.del('inprogress'); } catch (e) { toast('Could not save the ride: ' + e.message); }
-  renderHist();
+  renderHist(); renderPlan();
   const v = await ask(head + statGrid(rec.stats), btns);
   if (v === 'ftp') { S.ftp = rec.ftpResult; S.ftpDate = Date.now(); saveS(); renderHome(); toast('FTP set to ' + S.ftp + ' W'); }
 }
@@ -661,16 +671,119 @@ function drawRide(svg, sm) {
   svg.innerHTML = `<polyline points="${cp}" fill="none" stroke="var(--mute)" stroke-width="1" opacity=".55"/>${hp ? `<polyline points="${hp}" fill="none" stroke="var(--blue)" stroke-width="1.3"/>` : ''}<polyline points="${tp}" fill="none" stroke="var(--red)" stroke-width="1.6" stroke-dasharray="5 3"/><polyline points="${pp}" fill="none" stroke="var(--ink)" stroke-width="1.6"/>`;
 }
 
+// ---------- training plan ----------
+// About 4 rides a week, mostly easy, with 1–2 harder days and an FTP check-in every ~4 weeks.
+// Finished rides tick sessions off automatically. The schedule is re-projected from today, so a missed day just slides.
+const HARD = ['tempo', 'ss', 'thr', 'vo2'], isHard = id => id === 'ramp' || id === 'hard' || HARD.includes(id);
+const wk = (ids, at) => ids.map((id, i) => ({ id, at: at[i] })); // at = day within the week
+const CHECK = wk(['easy', 'ramp'], [0, 2]);
+const BLOCKS = [
+  { name: 'Getting started', note: 'Two easy rides to settle in, then an FTP test so every workout fits you.', weeks: [wk(['easy', 'easy', 'ramp'], [0, 2, 4])] },
+  { name: 'Base', note: 'Mostly easy riding plus one interval day a week, then an FTP check-in.', weeks: [...Array(2).fill(wk(['easy', 'tempo', 'easy', 'easy'], [0, 2, 4, 5])), ...Array(2).fill(wk(['easy', 'ss', 'easy', 'easy'], [0, 2, 4, 5])), CHECK] },
+  { name: 'Build', note: 'Two harder days a week, including VO2 max, with a lighter week before the FTP check-in.', weeks: [...Array(2).fill(wk(['easy', 'ss', 'easy', 'vo2'], [0, 2, 4, 6])), wk(['easy', 'thr', 'easy', 'vo2'], [0, 2, 4, 6]), wk(['easy', 'ss', 'easy', 'easy'], [0, 2, 4, 5]), CHECK] }
+];
+const blockDef = b => BLOCKS[Math.min(b, BLOCKS.length - 1)];
+const sessionsOf = b => blockDef(b).weeks.flatMap((w, wi) => w.map(s => ({ ...s, wi, day: wi * 7 + s.at, done: null })));
+const dayOf = t => { const d = new Date(t); return Math.round(new Date(d.getFullYear(), d.getMonth(), d.getDate()) / 864e5); };
+const dayDate = n => { const t = new Date(); return new Date(t.getFullYear(), t.getMonth(), t.getDate() + n - dayOf(t)); };
+const whenText = (n, today) => n === today ? 'today' : n === today + 1 ? 'tomorrow' : 'on ' + dayLabel(n, today);
+const dayLabel = (n, today) => n === today ? 'Today' : n === today + 1 ? 'Tomorrow' : dayDate(n).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+function rideKind(r) {
+  if (r.demo || !r.stats) return null;
+  if (r.wid === 'ramp') return r.ftpResult ? 'ramp' : null;
+  const w = HARD.includes(r.wid) && LIB.find(x => x.id === r.wid);
+  if (w && r.stats.dur >= expand(w).total * .75) return r.wid;
+  if (r.stats.dur < 1200) return null; // other rides count from 20 minutes
+  return r.stats.IF > .8 ? 'hard' : 'easy';
+}
+function planState(rides) {
+  const P = store.get('plan', null); if (!P) return null;
+  let block = P.block, from = P.start, ses = sessionsOf(block), last = null;
+  const rs = rides.filter(r => !r.demo && r.start >= from).sort((a, b) => a.start - b.start);
+  for (const r of rs) {
+    const k = rideKind(r); if (!k) continue;
+    if (k === 'ramp') { // a finished FTP test always closes the block
+      if (r.start < (P.made || 0)) continue;
+      block++; from = r.start + 1; ses = sessionsOf(block); last = { day: dayOf(r.start), id: 'ramp', gap: 2 }; continue;
+    }
+    const wi = ses.find(s => !s.done)?.wi; if (wi == null) continue;
+    const cur = ses.filter(s => !s.done && s.wi === wi && s.id !== 'ramp');
+    const slot = cur.find(s => s.id === k) || (k !== 'easy' && cur.find(s => HARD.includes(s.id))) || cur.find(s => s.id === 'easy');
+    if (!slot) continue; // an extra ride this week: fine, it just doesn't tick anything off
+    slot.done = r.start; slot.rname = r.name; last = { day: dayOf(r.start), id: k, pday: slot.day };
+  }
+  if (block !== P.block) store.set('plan', { block, start: from, made: P.made });
+  const today = dayOf(Date.now());
+  const rodeToday = rides.some(r => !r.demo && dayOf(r.start) === today && r.stats?.dur >= 600);
+  const pend = ses.filter(s => !s.done), sched = [];
+  let day = today;
+  if (last && pend.length) {
+    let g = last.gap ?? clamp(pend[0].day - last.pday, 1, 3);
+    if (isHard(last.id) && isHard(pend[0].id)) g = Math.max(g, 2);
+    day = last.day + g;
+  }
+  day = Math.max(day, today + (rodeToday ? 1 : 0));
+  pend.forEach((s, i) => {
+    if (i) { let g = clamp(s.day - pend[i - 1].day, 1, 3); if (isHard(s.id) && isHard(pend[i - 1].id)) g = Math.max(g, 2); day += g; }
+    sched.push({ ...s, when: day });
+  });
+  return { block, def: blockDef(block), ses, sched, today, rodeToday, weeks: blockDef(block).weeks.length };
+}
+function sesInfo(id) {
+  const w = LIB.find(x => x.id === id);
+  const min = id === 'ramp' ? '15–25 min' : Math.round(expand(w).total / 60) + ' min';
+  const why = id === 'easy' ? 'Easy, conversational pace. Any easy ride of 20+ minutes counts, including Endurance or a free ride.'
+    : id === 'ramp' ? 'FTP check-in. Go easy or rest the day before, then ride until you can’t hold the target.' : w.desc;
+  const top = id === 'ramp' ? 1.3 : Math.max(...w.steps.map(s => s.p2 ?? s.p ?? 0));
+  return { name: w.name, min, why, color: ZC[zone(top)] };
+}
+async function renderPlan() {
+  const el = $('#v-plan');
+  let rides = []; try { rides = (await DB.all()).filter(r => r.id !== 'inprogress'); } catch {}
+  const st = planState(rides);
+  if (!st) {
+    el.innerHTML = `<h2>Training plan</h2><div class="pcard"><p>A simple plan for general fitness: about <b>4 rides a week of around 30 minutes</b>. Most are easy, with one or two harder interval days, and an FTP check-in about every 4 weeks so the workouts keep up with you.</p><p class="sub">The plan shows what to ride each day until the next check-in. Finished rides tick off by themselves, and if you miss a day the schedule just slides forward.</p><button id="pStart" class="btn">Start the plan</button></div>`;
+    return;
+  }
+  const { def, sched, today, rodeToday } = st, nx = sched[0], ck = sched[sched.length - 1];
+  const wi = nx ? nx.wi : 0, wkLbl = st.block === 0 ? '' : wi === st.weeks - 1 ? ' · check-in week' : ` · week ${wi + 1} of ${st.weeks - 1}`;
+  const ok = bike && bike.ready, conn = ok ? '' : '<button id="pConn" class="btn ghost">Connect bike</button>';
+  let card;
+  if (!nx) card = `<small>Today</small><b class="pt">All done</b>`;
+  else {
+    const i = sesInfo(nx.id);
+    if (nx.when === today) card = `<small>Today</small><b class="pt"><i class="dot" style="background:${i.color}"></i>${esc(i.name)}</b><p class="sub">${i.min} · ${esc(i.why)}</p><div class="crow">${conn}<button class="btn" data-w="${nx.id}">Start</button></div>`;
+    else card = `<small>Today</small><b class="pt">${rodeToday ? 'Done for today ✓' : 'Rest day'}</b><p class="sub">Next: <b>${esc(i.name)}</b> ${whenText(nx.when, today)}.${rodeToday ? '' : ' Resting is part of the plan: it’s when you get fitter.'}</p><div class="crow"><button class="btn ghost" data-w="${nx.id}">Ride it today instead</button></div>`;
+  }
+  // every day from today until the check-in
+  const byDay = new Map(sched.map(s => [s.when, s])), rows = [];
+  for (let d = today; ck && d <= ck.when; d++) {
+    const s = byDay.get(d), lbl = dayLabel(d, today);
+    if (!s) { rows.push(`<div class="pday rest"><span class="d">${lbl}</span><span>${d === today && rodeToday ? 'Done ✓' : 'Rest'}</span></div>`); continue; }
+    const i = sesInfo(s.id);
+    rows.push(`<button class="pday" data-w="${s.id}"><span class="d">${lbl}</span><span class="pn"><i class="dot" style="background:${i.color}"></i>${esc(i.name)}</span><span class="pm">${s.id === 'ramp' ? 'check-in' : i.min}</span></button>`);
+  }
+  const done = st.ses.filter(s => s.done).sort((a, b) => a.done - b.done).map(s => `<div class="pday rest"><span class="d">${dayLabel(dayOf(s.done), today)}</span><span>✓ ${esc(s.rname || sesInfo(s.id).name)}</span></div>`);
+  el.innerHTML = `<h2>Training plan</h2><p class="sub">${esc(def.name)}${wkLbl}${ck ? ` · FTP check-in ${whenText(ck.when, today)}` : ''}</p>
+   <div class="pcard">${card}</div>
+   <h3>Coming up</h3><div class="plist">${rows.join('')}</div>
+   ${done.length ? `<h3>Done in this block</h3><div class="plist">${done.join('')}</div>` : ''}
+   <p class="sub">${esc(def.note)} Rides tick off by themselves; if you miss a day, everything slides forward. Feeling worn out? Take an extra rest day, or tap − during a workout.</p>
+   <button id="pReset" class="btn link">Restart the plan</button>`;
+}
+
 // ---------- views ----------
 function tab(v) {
-  for (const k of ['home', 'hist', 'set']) $('#v-' + k).hidden = k !== v;
+  for (const k of ['home', 'plan', 'hist', 'set']) $('#v-' + k).hidden = k !== v;
   $$('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
   if (v === 'hist') renderHist();
+  if (v === 'plan') renderPlan();
   if (v === 'set') renderSet();
   if (v === 'home') requestAnimationFrame(drawCards);
   scrollTo(0, 0);
 }
 function renderConn() {
+  if (!$('#v-plan').hidden) renderPlan();
   const c = $('#conn');
   if (!bike) {
     c.innerHTML = navigator.bluetooth
@@ -758,7 +871,7 @@ async function testCmd(kind) {
 }
 async function backup() {
   const rides = (await DB.all()).filter(r => r.id !== 'inprogress');
-  dl(`bike-coach-backup-${ymd()}.json`, JSON.stringify({ app: 'bike-coach', v: 2, settings: S, model: realM, imported: store.get('imported', []), rides }), 'application/json');
+  dl(`bike-coach-backup-${ymd()}.json`, JSON.stringify({ app: 'bike-coach', v: 2, settings: S, model: realM, imported: store.get('imported', []), plan: store.get('plan', null), rides }), 'application/json');
 }
 async function restore(f) {
   if (!f) return;
@@ -769,6 +882,7 @@ async function restore(f) {
     const cur = store.get('imported', []), ids = new Set(cur.map(x => x.id));
     store.set('imported', [...cur, ...(j.imported || []).filter(x => !ids.has(x.id))]);
     if (j.v >= 2 && j.model && !Object.keys(realM.n).some(l => realM.n[l] >= 5)) { Object.assign(realM, j.model); store.set('model2', realM); }
+    if (j.plan && !store.get('plan', null)) store.set('plan', j.plan);
     toast(`Restored ${j.rides.length} rides`); renderHome(); renderHist();
   } catch (e) { toast('Restore failed: ' + e.message); }
 }
@@ -818,7 +932,10 @@ document.addEventListener('click', e => {
     ftpGo: () => { tab('set'); setTimeout(() => $('#sFtp')?.focus(), 60); },
     sTestErg: () => testCmd('erg'), sTestSim: () => testCmd('sim'),
     sReset: () => { if (confirm('Forget what the app has learned about your bike’s power at each level?')) { M.k = {}; M.n = {}; saveM(); renderSet(); } },
-    sBak: backup
+    sBak: backup,
+    pConn: () => connectBike(false),
+    pStart: () => { const d = new Date(); store.set('plan', { block: 0, start: +new Date(d.getFullYear(), d.getMonth(), d.getDate()), made: Date.now() }); renderPlan(); },
+    pReset: () => { if (confirm('Restart the plan from the beginning? Your rides stay in History.')) { const d = new Date(); store.set('plan', { block: 0, start: +new Date(d.getFullYear(), d.getMonth(), d.getDate()), made: Date.now() }); renderPlan(); } }
   }[t.id] || (() => {}))();
 });
 document.addEventListener('change', e => {
