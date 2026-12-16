@@ -210,7 +210,7 @@ function dl(name, text, type) {
 }
 
 // ---------- settings & storage ----------
-const S = Object.assign({ ftp: 130, ftpDate: null, resFmt: 'u8x10', erg: 'app', beep: true, autoPause: true, minL: 1, maxL: 16 }, store.get('settings', {}));
+const S = Object.assign({ ftp: 130, ftpDate: null, resFmt: 'u8x10', erg: 'app', beep: true, autoPause: true, bgAudio: true, minL: 1, maxL: 16 }, store.get('settings', {}));
 const saveS = () => store.set('settings', S);
 // model v2 (power proportional to cadence); the v1 model assumed rpm^1.5 and is discarded
 try { localStorage.removeItem('bc.model'); } catch {}
@@ -478,14 +478,22 @@ function beep(f = 660, d = .12) {
   if (!S.beep || !ac) return;
   try { const o = ac.createOscillator(), g = ac.createGain(); o.frequency.value = f; g.gain.setValueAtTime(.25, ac.currentTime); g.gain.exponentialRampToValueAtTime(.001, ac.currentTime + d); o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + d); } catch {}
 }
+// Chrome tends not to freeze a page that is playing sound, so during a ride we play a 25 Hz tone
+// far too quiet and too low for a phone speaker to reproduce. It mixes with other apps' audio.
+let ka = null;
+function keepAlive(on) {
+  if (!on || !S.bgAudio) { try { ka?.stop(); } catch {} ka = null; return; }
+  if (ka || !ac) return;
+  try { const o = ac.createOscillator(), g = ac.createGain(); o.frequency.value = 25; g.gain.value = .005; o.connect(g).connect(ac.destination); o.start(); ka = o; } catch {}
+}
 async function wake() { try { wl = await navigator.wakeLock?.request('screen'); } catch {} }
-document.addEventListener('visibilitychange', () => { if (R && document.visibilityState === 'visible') wake(); });
+document.addEventListener('visibilitychange', () => { if (R && document.visibilityState === 'visible') { wake(); ensureAudio(); } });
 
 // ---------- ride engine ----------
 const H = [];
 function startRide(w) {
   if (!bike || !bike.ready) return toast('Connect the bike first');
-  ensureAudio(); wake();
+  ensureAudio(); wake(); keepAlive(true);
   const { steps, total } = expand(w);
   R = { w, steps, total: w.free ? Infinity : total, t: 0, state: 'waiting', manual: false, lowFor: 0, bias: 0, lOff: 0, fMode: 'erg', fW: Math.round(S.ftp * .6 / 5) * 5, fL: 5, samples: [], start: Date.now(), lastChange: 0, lastW: null, lastIdx: -1, saved: Date.now(), mis: 0, inRamp: false };
   H.length = 0;
@@ -499,7 +507,7 @@ function startRide(w) {
   R.iv = setInterval(() => tick(true), 1000);
 }
 function stopRide() {
-  if (!R) return; clearInterval(R.iv); R = null;
+  if (!R) return; clearInterval(R.iv); R = null; keepAlive(false);
   $('#ride').hidden = true;
   wl?.release?.().catch(() => {}); wl = null;
 }
@@ -528,6 +536,18 @@ function tick(adv) {
   else if (S.autoPause && !r.inRamp && r.lowFor >= 3) r.state = 'paused';
   else r.state = 'riding';
 
+  // Android freezes the page while it's off screen, so ticks stop. If you were riding before
+  // such a gap and are riding again right after it, count the gap as ridden so the workout stays on time.
+  if (adv) {
+    if (r.lastTick && now - r.lastTick > 4000 && r.prevState === 'riding') r.gap = { secs: (r.gap?.secs || 0) + Math.round((now - r.lastTick) / 1000) - 1, end: now };
+    r.lastTick = now; r.prevState = r.state;
+    if (r.gap && r.state === 'riding' && live.cad >= 30) {
+      const g = r.w.free ? r.gap.secs : Math.min(r.gap.secs, Math.max(0, r.total - r.t));
+      r.gap = null;
+      if (g > 0) { r.t += g; r.gapNext = (r.gapNext || 0) + g; toast(`The app was off screen for ${fmt(g)} and couldn’t record it. The workout clock has caught up.`); }
+    } else if (r.gap && now - r.gap.end > 20000) r.gap = null; // you stopped during the gap
+  }
+
   let step = null, idx = -1;
   if (!r.w.free) [step, idx] = stepAt(r, r.t);
   let tg;
@@ -538,7 +558,8 @@ function tick(adv) {
   if (r.state === 'riding' && (newCad || !adv)) control(r, tg, c3);
 
   if (adv && r.state === 'riding') {
-    r.samples.push([r.t, Math.round((now - r.start) / 1000), Math.round(live.power), Math.round(live.cad), live.hr ?? null, bike.lastL ?? null, tg.w ?? null, +(live.speed || 0).toFixed(1)]);
+    r.samples.push([r.t, Math.round((now - r.start) / 1000), Math.round(live.power), Math.round(live.cad), live.hr ?? null, bike.lastL ?? null, tg.w ?? null, +(live.speed || 0).toFixed(1), r.gapNext || 0]);
+    r.gapNext = 0;
     const L = bike.lastL, since = bike.kind === 'ftms' ? bike.confirmedAt : r.lastChange;
     const rpm = H.slice(-3).map(x => x[1]);
     const agrees = live.resRaw == null || (now - live.resAt <= 4000 &&
@@ -646,18 +667,22 @@ async function endAsk() {
 
 // ---------- stats ----------
 function best(sm, n) { const p = sm.map(s => s[2]); if (p.length < n) return 0; let s = 0, b = 0; for (let i = 0; i < p.length; i++) { s += p[i]; if (i >= n) s -= p[i - n]; if (i >= n - 1) b = Math.max(b, s / n); } return Math.round(b); }
+// s[8] = seconds the app couldn't record just before this sample (page frozen off screen).
+// Time and load include those gaps, assuming you rode them like the rest of the ride.
 function stats(sm, ftp) {
   const n = sm.length, p = sm.map(s => s[2]), avg = p.reduce((a, b) => a + b, 0) / (n || 1);
+  const gap = sm.reduce((a, s) => a + (s[8] || 0), 0), dur = n + gap;
   let np = avg;
   if (n >= 30) { let s = 0, acc = 0, c = 0; for (let i = 0; i < n; i++) { s += p[i]; if (i >= 30) s -= p[i - 30]; if (i >= 29) { acc += (s / 30) ** 4; c++; } } np = (acc / c) ** .25; }
   const IF = np / ftp, cad = sm.filter(s => s[3] > 0).map(s => s[3]), hr = sm.filter(s => s[4]).map(s => s[4]);
   const A = a => a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : null;
   let mx = 0; for (const x of p) if (x > mx) mx = x;
-  return { dur: n, avg: Math.round(avg), np: Math.round(np), max: mx, kj: Math.round(p.reduce((a, b) => a + b, 0) / 1000), IF: +IF.toFixed(2), tss: Math.round(n * np * IF / (ftp * 3600) * 100), cad: A(cad), hr: A(hr), hrMax: hr.length ? Math.max(...hr) : null, b60: best(sm, 60), b300: best(sm, 300), b1200: best(sm, 1200) };
+  return { dur, gap, avg: Math.round(avg), np: Math.round(np), max: mx, kj: Math.round(avg * dur / 1000), IF: +IF.toFixed(2), tss: Math.round(dur * np * IF / (ftp * 3600) * 100), cad: A(cad), hr: A(hr), hrMax: hr.length ? Math.max(...hr) : null, b60: best(sm, 60), b300: best(sm, 300), b1200: best(sm, 1200) };
 }
 function statGrid(s) {
   const it = [['Time', fmt(s.dur)], ['Avg power', s.avg + ' W'], ['Normalized', s.np + ' W'], ['Max power', s.max + ' W'], ['Work', s.kj + ' kJ'], ['Training load', s.tss + ' TSS'], ['Intensity', s.IF], ['Avg cadence', s.cad ?? '–'], ['Avg heart rate', s.hr ?? '–'], ['Best 1 min', s.b60 ? s.b60 + ' W' : '–'], ['Best 5 min', s.b300 ? s.b300 + ' W' : '–'], ['Best 20 min', s.b1200 ? s.b1200 + ' W' : '–']];
-  return `<div class="sg">${it.map(([k, v]) => `<div><small>${k}</small><b>${esc(v)}</b></div>`).join('')}</div>`;
+  return `<div class="sg">${it.map(([k, v]) => `<div><small>${k}</small><b>${esc(v)}</b></div>`).join('')}</div>` +
+    (s.gap ? `<p class="sub">${fmt(s.gap)} of this ride wasn’t recorded because the app was off screen. Time, work and load include an estimate for it.</p>` : '');
 }
 const mkRec = r => ({ id: String(r.start), start: r.start, name: r.w.name, wid: r.w.id, ftp: S.ftp, demo: bike?.kind === 'demo', samples: r.samples, stats: stats(r.samples, S.ftp) });
 async function finish() {
@@ -696,8 +721,8 @@ ${pts}
 </Track></Lap><Notes>${esc(r.name)} (Bike Coach)</Notes></Activity></Activities></TrainingCenterDatabase>`;
 }
 function toCsv(r) {
-  return 'workout_time_s,clock_time_utc,power_w,cadence_rpm,heart_rate_bpm,level,target_w,speed_kmh\n' +
-    r.samples.map(s => [s[0], new Date(r.start + s[1] * 1000).toISOString(), s[2], s[3], s[4] ?? '', s[5] ?? '', s[6] ?? '', s[7]].join(',')).join('\n');
+  return 'workout_time_s,clock_time_utc,power_w,cadence_rpm,heart_rate_bpm,level,target_w,speed_kmh,note\n' +
+    r.samples.map(s => [s[0], new Date(r.start + s[1] * 1000).toISOString(), s[2], s[3], s[4] ?? '', s[5] ?? '', s[6] ?? '', s[7], s[8] ? `not recorded for ${s[8]} s before this row (app off screen)` : ''].join(',')).join('\n');
 }
 function drawRide(svg, sm) {
   const W = svg.clientWidth || 560, Hh = svg.clientHeight || 190;
@@ -894,6 +919,7 @@ function renderSet() {
   <div class="field"><label for="sErg">How to hold target watts<small>App: picks resistance levels to hit the target (works on your bike). Bike: uses the bike’s own power mode, if it has one.</small></label><select id="sErg"><option value="app">App (recommended)</option><option value="bike">Bike built-in</option></select></div>
   <div class="field"><label for="sRes">Resistance command format<small>Change only if the bike ignores level changes.</small></label><select id="sRes"><option value="u8x10">Standard</option><option value="u8x1">Plain level number</option><option value="s16x10">16-bit</option></select></div>
   <div class="field"><label for="sAP">Auto-pause<small>Pause the clock when you stop pedaling.</small></label><input type="checkbox" id="sAP" ${S.autoPause ? 'checked' : ''}></div>
+  <div class="field"><label for="sBg">Keep recording off screen<small>Plays an inaudible tone during rides so the phone doesn’t pause the app when you switch to another app. Experimental.</small></label><input type="checkbox" id="sBg" ${S.bgAudio ? 'checked' : ''}></div>
   <div class="field"><label for="sBp">Interval beeps<small>Three short beeps before each change.</small></label><input type="checkbox" id="sBp" ${S.beep ? 'checked' : ''}></div>
   <h3>Bike</h3>
   ${bike ? `<ul class="info"><li>${esc(bike.name)}${bike.kind === 'demo' ? ' (simulated)' : ''}</li><li>Resistance levels: ${S.minL}–${S.maxL}</li><li>Set resistance level: ${yes(T & 4)}</li><li>Built-in power mode: ${yes(T & 8)}</li><li>Hill simulation: ${yes(T & 8192)}</li>${b.pMax ? `<li>Power reading range: ${b.pMin}–${b.pMax} W</li>` : ''}<li>Last command: ${esc(bike.lastMsg || '–')}</li></ul>
@@ -985,6 +1011,7 @@ document.addEventListener('change', e => {
   if (t.id === 'sRes') { S.resFmt = t.value; saveS(); if (bike) bike.lastL = null; }
   if (t.id === 'sAP') { S.autoPause = t.checked; saveS(); }
   if (t.id === 'sBp') { S.beep = t.checked; saveS(); }
+  if (t.id === 'sBg') { S.bgAudio = t.checked; saveS(); keepAlive(!!R); }
   if (t.id === 'zwo') { importZwo([...t.files]); t.value = ''; }
   if (t.id === 'sRst') { restore(t.files[0]); t.value = ''; }
 });
